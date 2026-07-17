@@ -9,6 +9,11 @@ struct Sample {
     nested: Option<Vec<f64>>,
 }
 
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct NamedSample {
+    position: f64,
+}
+
 #[test]
 fn full_precision_roundtrips_exactly() {
     let value = Sample {
@@ -54,4 +59,23 @@ fn invalid_quantization_is_rejected() {
         quantized_bitcode::Config::fixed_i16(0.0)
     )
     .is_err());
+}
+
+#[test]
+fn best_effort_quantization_clamps_and_reports() {
+    let config = quantized_bitcode::Config::fixed_i16(1000.0);
+    let result = quantized_bitcode::serialize_with_config_best_effort(
+        &NamedSample { position: 100.0 },
+        config,
+    )
+    .unwrap();
+
+    assert_eq!(result.warnings.len(), 1);
+    assert_eq!(result.warnings[0].value, 100.0);
+    assert_eq!(result.warnings[0].clamped_value, 32.767);
+    assert_eq!(result.warnings[0].field, Some("position"));
+
+    let decoded: NamedSample =
+        quantized_bitcode::deserialize_with_config(&result.bytes, config).unwrap();
+    assert_eq!(decoded.position, 32.767);
 }
