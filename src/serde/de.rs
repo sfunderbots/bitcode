@@ -1,5 +1,6 @@
 use crate::bool::BoolDecoder;
 use crate::coder::{Decoder, Result, View};
+use crate::config::{dequantize, Config, FloatEncoding};
 use crate::consume::expect_eof;
 use crate::error::{err, error, Error};
 use crate::f32::F32Decoder;
@@ -25,17 +26,25 @@ mod inner {
     ///
     /// **Warning:** The format is incompatible with [`encode`][`crate::encode`] and subject to
     /// change between major versions.
-    pub fn deserialize<'de, T: Deserialize<'de>>(mut bytes: &'de [u8]) -> Result<T, Error> {
+    pub fn deserialize<'de, T: Deserialize<'de>>(bytes: &'de [u8]) -> Result<T, Error> {
+        deserialize_with_config(bytes, Config::full_precision())
+    }
+
+    pub fn deserialize_with_config<'de, T: Deserialize<'de>>(
+        mut bytes: &'de [u8],
+        config: Config,
+    ) -> Result<T, Error> {
         let mut decoder = SerdeDecoder::Unspecified { length: 1 };
         let t = T::deserialize(DecoderWrapper {
             decoder: &mut decoder,
             input: &mut bytes,
+            config,
         })?;
         expect_eof(bytes)?;
         Ok(t)
     }
 }
-pub use inner::deserialize;
+pub use inner::{deserialize, deserialize_with_config};
 
 enum SerdeDecoder<'a> {
     Bool(BoolDecoder<'a>),
@@ -107,6 +116,7 @@ impl<'a> View<'a> for SerdeDecoder<'a> {
 struct DecoderWrapper<'a, 'de> {
     decoder: &'a mut SerdeDecoder<'de>,
     input: &'a mut &'de [u8],
+    config: Config,
 }
 
 macro_rules! specify {
@@ -162,7 +172,13 @@ impl<'de> Deserializer<'de> for DecoderWrapper<'_, 'de> {
 
     // Use native decoders.
     impl_de!(deserialize_bool, visit_bool, bool, Bool);
-    impl_de!(deserialize_f32, visit_f32, f32, F32);
+    #[inline(always)]
+    fn deserialize_f32<V>(self, v: V) -> Result<V::Value>
+    where
+        V: Visitor<'de>,
+    {
+        self.deserialize_float(v, true)
+    }
     impl_de!(deserialize_u8, visit_u8, u8, U8);
     impl_de!(deserialize_u16, visit_u16, u16, U16);
     impl_de!(deserialize_u32, visit_u32, u32, U32);
@@ -176,7 +192,13 @@ impl<'de> Deserializer<'de> for DecoderWrapper<'_, 'de> {
     impl_de!(deserialize_i32, visit_i32, i32, U32);
     impl_de!(deserialize_i64, visit_i64, i64, U64);
     impl_de!(deserialize_i128, visit_i128, i128, U128);
-    impl_de!(deserialize_f64, visit_f64, f64, U64);
+    #[inline(always)]
+    fn deserialize_f64<V>(self, v: V) -> Result<V::Value>
+    where
+        V: Visitor<'de>,
+    {
+        self.deserialize_float(v, false)
+    }
 
     #[inline(always)]
     fn deserialize_char<V>(self, v: V) -> Result<V::Value>
@@ -225,6 +247,7 @@ impl<'de> Deserializer<'de> for DecoderWrapper<'_, 'de> {
             1 => v.visit_some(DecoderWrapper {
                 decoder,
                 input: &mut *self.input,
+                config: self.config,
             }),
             _ => err("invalid option"),
         }
@@ -281,6 +304,7 @@ impl<'de> Deserializer<'de> for DecoderWrapper<'_, 'de> {
                         DecoderWrapper {
                             decoder: &mut *self.wrapper.decoder,
                             input: &mut *self.wrapper.input,
+                            config: self.wrapper.config,
                         },
                     )?))
                 } else {
@@ -297,6 +321,7 @@ impl<'de> Deserializer<'de> for DecoderWrapper<'_, 'de> {
             wrapper: DecoderWrapper {
                 decoder,
                 input: self.input,
+                config: self.config,
             },
             len,
         })
@@ -313,6 +338,7 @@ impl<'de> Deserializer<'de> for DecoderWrapper<'_, 'de> {
                 decoders: core::slice::from_mut(self.decoder),
                 input: self.input,
                 index: 0,
+                config: self.config,
             });
         }
 
@@ -347,6 +373,7 @@ impl<'de> Deserializer<'de> for DecoderWrapper<'_, 'de> {
             decoders: &'a mut [SerdeDecoder<'de>],
             input: &'a mut &'de [u8],
             index: usize,
+            config: Config,
         }
         impl<'de> SeqAccess<'de> for Access<'_, 'de> {
             type Error = Error;
@@ -363,6 +390,7 @@ impl<'de> Deserializer<'de> for DecoderWrapper<'_, 'de> {
                         DecoderWrapper {
                             decoder,
                             input: &mut *self.input,
+                            config: self.config,
                         },
                     )?))
                 } else {
@@ -380,6 +408,7 @@ impl<'de> Deserializer<'de> for DecoderWrapper<'_, 'de> {
             decoders,
             input: &mut *self.input,
             index: 0,
+            config: self.config,
         })
     }
 
@@ -403,6 +432,7 @@ impl<'de> Deserializer<'de> for DecoderWrapper<'_, 'de> {
             input: &'a mut &'de [u8],
             len: usize,
             key_deserialized: bool,
+            config: Config,
         }
 
         impl<'de> MapAccess<'de> for Access<'_, 'de> {
@@ -424,6 +454,7 @@ impl<'de> Deserializer<'de> for DecoderWrapper<'_, 'de> {
                         DecoderWrapper {
                             decoder: &mut self.decoders.0,
                             input: &mut *self.input,
+                            config: self.config,
                         },
                     )?))
                 } else {
@@ -447,6 +478,7 @@ impl<'de> Deserializer<'de> for DecoderWrapper<'_, 'de> {
                     DecoderWrapper {
                         decoder: &mut self.decoders.1,
                         input: &mut *self.input,
+                        config: self.config,
                     },
                 )
             }
@@ -463,6 +495,7 @@ impl<'de> Deserializer<'de> for DecoderWrapper<'_, 'de> {
             input: self.input,
             len,
             key_deserialized: false, // No keys have been deserialized yet, so next_value_seed can't be called.
+            config: self.config,
         })
     }
 
@@ -512,6 +545,41 @@ impl<'de> Deserializer<'de> for DecoderWrapper<'_, 'de> {
     }
 }
 
+impl<'a, 'de> DecoderWrapper<'a, 'de> {
+    fn deserialize_float<V>(mut self, v: V, is_f32: bool) -> Result<V::Value>
+    where
+        V: Visitor<'de>,
+    {
+        match self.config.float_encoding {
+            FloatEncoding::FullPrecision => {
+                if is_f32 {
+                    v.visit_f32(specify!(self, F32).decode())
+                } else {
+                    v.visit_f64(specify!(self, U64).decode())
+                }
+            }
+            FloatEncoding::FixedPointI16 { .. } => {
+                let value: i16 = specify!(self, U16).decode();
+                let value = dequantize(value as i32, self.config.float_encoding);
+                if is_f32 {
+                    v.visit_f32(value as f32)
+                } else {
+                    v.visit_f64(value)
+                }
+            }
+            FloatEncoding::FixedPointI32 { .. } => {
+                let value: i32 = specify!(self, U32).decode();
+                let value = dequantize(value, self.config.float_encoding);
+                if is_f32 {
+                    v.visit_f32(value as f32)
+                } else {
+                    v.visit_f64(value)
+                }
+            }
+        }
+    }
+}
+
 impl<'a, 'de> EnumAccess<'de> for DecoderWrapper<'a, 'de> {
     type Error = Error;
     type Variant = DecoderWrapper<'a, 'de>;
@@ -533,6 +601,7 @@ impl<'a, 'de> EnumAccess<'de> for DecoderWrapper<'a, 'de> {
             DecoderWrapper {
                 decoder,
                 input: &mut *self.input,
+                config: self.config,
             },
         ))
     }
@@ -573,6 +642,7 @@ impl<'de> VariantAccess<'de> for DecoderWrapper<'_, 'de> {
 
 #[cfg(test)]
 mod tests {
+    use crate::Config;
     use alloc::borrow::ToOwned;
     use alloc::collections::BTreeMap;
     use alloc::string::String;
@@ -652,6 +722,7 @@ mod tests {
         let w = super::DecoderWrapper {
             decoder: &mut super::SerdeDecoder::Unspecified { length: 1 },
             input: &mut input.as_slice(),
+            config: Config::full_precision(),
         };
 
         struct Visitor;

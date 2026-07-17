@@ -1,5 +1,6 @@
 use crate::bool::BoolEncoder;
 use crate::coder::{Buffer, Encoder, Result};
+use crate::config::{quantize, Config, FloatEncoding};
 use crate::error::{err, Error};
 use crate::f32::F32Encoder;
 use crate::int::IntEncoder;
@@ -26,6 +27,13 @@ mod inner {
     /// **Warning:** The format is incompatible with [`decode`][`crate::decode`] and subject to
     /// change between major versions.
     pub fn serialize<T: Serialize + ?Sized>(t: &T) -> Result<Vec<u8>, Error> {
+        serialize_with_config(t, Config::full_precision())
+    }
+
+    pub fn serialize_with_config<T: Serialize + ?Sized>(
+        t: &T,
+        config: Config,
+    ) -> Result<Vec<u8>, Error> {
         let mut lazy = LazyEncoder::Unspecified {
             reserved: NonZeroUsize::new(1),
         };
@@ -33,11 +41,12 @@ mod inner {
         t.serialize(EncoderWrapper {
             lazy: &mut lazy,
             index_alloc: &mut index_alloc,
+            config,
         })?;
         Ok(lazy.collect(index_alloc))
     }
 }
-pub use inner::serialize;
+pub use inner::{serialize, serialize_with_config};
 
 enum SpecifiedEncoder {
     Bool(BoolEncoder),
@@ -234,6 +243,7 @@ macro_rules! specify {
 struct EncoderWrapper<'a> {
     lazy: &'a mut LazyEncoder,
     index_alloc: &'a mut usize,
+    config: Config,
 }
 
 impl<'a> EncoderWrapper<'a> {
@@ -255,6 +265,7 @@ impl<'a> EncoderWrapper<'a> {
         Ok(Self {
             lazy,
             index_alloc: self.index_alloc,
+            config: self.config,
         })
     }
 }
@@ -283,7 +294,10 @@ impl<'a> Serializer for EncoderWrapper<'a> {
 
     // Use native encoders.
     impl_ser!(serialize_bool, bool, Bool);
-    impl_ser!(serialize_f32, f32, F32);
+    #[inline]
+    fn serialize_f32(self, v: f32) -> Result<()> {
+        self.serialize_float(v as f64, true)
+    }
     impl_ser!(serialize_i8, i8, I8);
     impl_ser!(serialize_i16, i16, I16);
     impl_ser!(serialize_i32, i32, I32);
@@ -297,7 +311,10 @@ impl<'a> Serializer for EncoderWrapper<'a> {
     impl_ser!(serialize_u128, u128, U128);
 
     // IntEncoder works on f64/char.
-    impl_ser!(serialize_f64, f64, U64);
+    #[inline]
+    fn serialize_f64(self, v: f64) -> Result<()> {
+        self.serialize_float(v, false)
+    }
     impl_ser!(serialize_char, char, U32);
 
     #[inline(always)]
@@ -375,6 +392,7 @@ impl<'a> Serializer for EncoderWrapper<'a> {
             lazy: &mut b.1,
             index_alloc: self.index_alloc,
             len,
+            config: self.config,
         })
     }
 
@@ -385,6 +403,7 @@ impl<'a> Serializer for EncoderWrapper<'a> {
             return Ok(TupleSerializer {
                 encoders: core::slice::from_mut(self.lazy),
                 index_alloc: self.index_alloc,
+                config: self.config,
             });
         }
 
@@ -429,6 +448,7 @@ impl<'a> Serializer for EncoderWrapper<'a> {
         Ok(TupleSerializer {
             encoders,
             index_alloc: self.index_alloc,
+            config: self.config,
         })
     }
 
@@ -464,6 +484,7 @@ impl<'a> Serializer for EncoderWrapper<'a> {
             index_alloc: self.index_alloc,
             len,
             key_serialized: false, // No keys have been serialized yet, so serialize_value can't be called.
+            config: self.config,
         })
     }
 
@@ -489,6 +510,33 @@ impl<'a> Serializer for EncoderWrapper<'a> {
     }
 }
 
+impl<'a> EncoderWrapper<'a> {
+    fn serialize_float(self, value: f64, is_f32: bool) -> Result<()> {
+        match self.config.float_encoding {
+            FloatEncoding::FullPrecision => {
+                if is_f32 {
+                    specify!(self, F32).encode(&(value as f32));
+                } else {
+                    specify!(self, U64).encode(&value);
+                }
+                Ok(())
+            }
+            FloatEncoding::FixedPointI16 { .. } => {
+                let value = quantize(value, self.config.float_encoding)
+                    .map_err(crate::error::error_from_display)? as i16;
+                specify!(self, I16).encode(&value);
+                Ok(())
+            }
+            FloatEncoding::FixedPointI32 { .. } => {
+                let value = quantize(value, self.config.float_encoding)
+                    .map_err(crate::error::error_from_display)?;
+                specify!(self, I32).encode(&value);
+                Ok(())
+            }
+        }
+    }
+}
+
 macro_rules! ok_error_end {
     () => {
         type Ok = ();
@@ -504,6 +552,7 @@ struct SeqSerializer<'a> {
     lazy: &'a mut LazyEncoder,
     index_alloc: &'a mut usize,
     len: usize,
+    config: Config,
 }
 
 impl SerializeSeq for SeqSerializer<'_> {
@@ -515,6 +564,7 @@ impl SerializeSeq for SeqSerializer<'_> {
         value.serialize(EncoderWrapper {
             lazy: &mut *self.lazy,
             index_alloc: &mut *self.index_alloc,
+            config: self.config,
         })
     }
 }
@@ -522,6 +572,7 @@ impl SerializeSeq for SeqSerializer<'_> {
 struct TupleSerializer<'a> {
     encoders: &'a mut [LazyEncoder], // [field0, field1, ..]
     index_alloc: &'a mut usize,
+    config: Config,
 }
 
 macro_rules! impl_tuple {
@@ -537,6 +588,7 @@ macro_rules! impl_tuple {
                 value.serialize(EncoderWrapper {
                     lazy,
                     index_alloc: &mut *self.index_alloc,
+                    config: self.config,
                 })
             }
 
@@ -559,6 +611,7 @@ struct MapSerializer<'a> {
     index_alloc: &'a mut usize,
     len: usize,
     key_serialized: bool,
+    config: Config,
 }
 
 impl SerializeMap for MapSerializer<'_> {
@@ -575,6 +628,7 @@ impl SerializeMap for MapSerializer<'_> {
         key.serialize(EncoderWrapper {
             lazy: &mut self.encoders.0,
             index_alloc: &mut *self.index_alloc,
+            config: self.config,
         })
     }
 
@@ -591,6 +645,7 @@ impl SerializeMap for MapSerializer<'_> {
         value.serialize(EncoderWrapper {
             lazy: &mut self.encoders.1,
             index_alloc: &mut *self.index_alloc,
+            config: self.config,
         })
     }
     // TODO implement serialize_entry to avoid checking key_serialized.
@@ -598,6 +653,7 @@ impl SerializeMap for MapSerializer<'_> {
 
 #[cfg(test)]
 mod tests {
+    use crate::Config;
     use core::num::NonZeroUsize;
     use serde::ser::{SerializeMap, SerializeSeq, SerializeTuple};
     use serde::{Serialize, Serializer};
@@ -659,6 +715,10 @@ mod tests {
                     reserved: NonZeroUsize::new(1),
                 },
                 index_alloc: &mut 0,
+                config: Config::full_precision(),
+                best_effort: false,
+                warnings: &mut Vec::new(),
+                field_name: None,
             }
         };
     }

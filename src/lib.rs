@@ -17,6 +17,7 @@ extern crate test;
 mod bool;
 mod buffer;
 mod coder;
+mod config;
 mod consume;
 mod derive;
 mod error;
@@ -33,6 +34,7 @@ mod str;
 mod u8_char;
 
 pub use crate::buffer::Buffer;
+pub use crate::config::{Config, FloatEncoding};
 pub use crate::derive::*;
 pub use crate::error::Error;
 
