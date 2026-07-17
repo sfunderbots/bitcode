@@ -1,6 +1,6 @@
 use crate::bool::BoolEncoder;
 use crate::coder::{Buffer, Encoder, Result};
-use crate::config::{quantize, Config, FloatEncoding};
+use crate::config::{quantize, quantize_clamped, Config, FloatEncoding, QuantizationError};
 use crate::error::{err, Error};
 use crate::f32::F32Encoder;
 use crate::int::IntEncoder;
@@ -16,6 +16,13 @@ use serde::ser::{
     SerializeTupleStruct, SerializeTupleVariant,
 };
 use serde::{Serialize, Serializer};
+
+/// Serialized bytes plus warnings generated while clamping out-of-range values.
+#[derive(Debug, Default)]
+pub struct BestEffortSerialization {
+    pub bytes: Vec<u8>,
+    pub warnings: Vec<QuantizationError>,
+}
 
 // Redefine Result from crate::coder::Result to std::result::Result since the former isn't public.
 mod inner {
@@ -34,6 +41,30 @@ mod inner {
         t: &T,
         config: Config,
     ) -> Result<Vec<u8>, Error> {
+        serialize_inner(t, config, false, &mut Vec::new()).map(|result| result.bytes)
+    }
+
+    /// Serializes while clamping fixed-point values that exceed their target range.
+    ///
+    /// Structural serialization failures are returned as `Err`. Quantization failures are
+    /// recorded as warnings and the clamped bytes are returned in the successful result.
+    pub fn serialize_with_config_best_effort<T: Serialize + ?Sized>(
+        t: &T,
+        config: Config,
+    ) -> Result<BestEffortSerialization, Error> {
+        let mut warnings = Vec::new();
+        serialize_inner(t, config, true, &mut warnings).map(|mut result| {
+            result.warnings = warnings;
+            result
+        })
+    }
+
+    fn serialize_inner<T: Serialize + ?Sized>(
+        t: &T,
+        config: Config,
+        best_effort: bool,
+        warnings: &mut Vec<QuantizationError>,
+    ) -> Result<BestEffortSerialization, Error> {
         let mut lazy = LazyEncoder::Unspecified {
             reserved: NonZeroUsize::new(1),
         };
@@ -42,11 +73,17 @@ mod inner {
             lazy: &mut lazy,
             index_alloc: &mut index_alloc,
             config,
+            best_effort,
+            warnings,
+            field_name: None,
         })?;
-        Ok(lazy.collect(index_alloc))
+        Ok(BestEffortSerialization {
+            bytes: lazy.collect(index_alloc),
+            warnings: Vec::new(),
+        })
     }
 }
-pub use inner::{serialize, serialize_with_config};
+pub use inner::{serialize, serialize_with_config, serialize_with_config_best_effort};
 
 enum SpecifiedEncoder {
     Bool(BoolEncoder),
@@ -244,6 +281,9 @@ struct EncoderWrapper<'a> {
     lazy: &'a mut LazyEncoder,
     index_alloc: &'a mut usize,
     config: Config,
+    best_effort: bool,
+    warnings: &'a mut Vec<QuantizationError>,
+    field_name: Option<&'static str>,
 }
 
 impl<'a> EncoderWrapper<'a> {
@@ -266,6 +306,9 @@ impl<'a> EncoderWrapper<'a> {
             lazy,
             index_alloc: self.index_alloc,
             config: self.config,
+            best_effort: self.best_effort,
+            warnings: self.warnings,
+            field_name: self.field_name,
         })
     }
 }
@@ -393,6 +436,9 @@ impl<'a> Serializer for EncoderWrapper<'a> {
             index_alloc: self.index_alloc,
             len,
             config: self.config,
+            best_effort: self.best_effort,
+            warnings: &mut *self.warnings,
+            field_name: self.field_name,
         })
     }
 
@@ -404,6 +450,9 @@ impl<'a> Serializer for EncoderWrapper<'a> {
                 encoders: core::slice::from_mut(self.lazy),
                 index_alloc: self.index_alloc,
                 config: self.config,
+                best_effort: self.best_effort,
+                warnings: &mut *self.warnings,
+                field_name: self.field_name,
             });
         }
 
@@ -449,6 +498,9 @@ impl<'a> Serializer for EncoderWrapper<'a> {
             encoders,
             index_alloc: self.index_alloc,
             config: self.config,
+            best_effort: self.best_effort,
+            warnings: &mut *self.warnings,
+            field_name: self.field_name,
         })
     }
 
@@ -485,6 +537,9 @@ impl<'a> Serializer for EncoderWrapper<'a> {
             len,
             key_serialized: false, // No keys have been serialized yet, so serialize_value can't be called.
             config: self.config,
+            best_effort: self.best_effort,
+            warnings: &mut *self.warnings,
+            field_name: self.field_name,
         })
     }
 
@@ -522,14 +577,34 @@ impl<'a> EncoderWrapper<'a> {
                 Ok(())
             }
             FloatEncoding::FixedPointI16 { .. } => {
-                let value = quantize(value, self.config.float_encoding)
-                    .map_err(crate::error::error_from_display)? as i16;
+                let value = if self.best_effort {
+                    let (value, warning) = quantize_clamped(value, self.config.float_encoding)
+                        .map_err(crate::error::error_from_display)?;
+                    if let Some(mut warning) = warning {
+                        warning.field = self.field_name;
+                        self.warnings.push(warning);
+                    }
+                    value
+                } else {
+                    quantize(value, self.config.float_encoding)
+                        .map_err(crate::error::error_from_display)?
+                } as i16;
                 specify!(self, I16).encode(&value);
                 Ok(())
             }
             FloatEncoding::FixedPointI32 { .. } => {
-                let value = quantize(value, self.config.float_encoding)
-                    .map_err(crate::error::error_from_display)?;
+                let value = if self.best_effort {
+                    let (value, warning) = quantize_clamped(value, self.config.float_encoding)
+                        .map_err(crate::error::error_from_display)?;
+                    if let Some(mut warning) = warning {
+                        warning.field = self.field_name;
+                        self.warnings.push(warning);
+                    }
+                    value
+                } else {
+                    quantize(value, self.config.float_encoding)
+                        .map_err(crate::error::error_from_display)?
+                };
                 specify!(self, I32).encode(&value);
                 Ok(())
             }
@@ -553,6 +628,9 @@ struct SeqSerializer<'a> {
     index_alloc: &'a mut usize,
     len: usize,
     config: Config,
+    best_effort: bool,
+    warnings: &'a mut Vec<QuantizationError>,
+    field_name: Option<&'static str>,
 }
 
 impl SerializeSeq for SeqSerializer<'_> {
@@ -565,6 +643,9 @@ impl SerializeSeq for SeqSerializer<'_> {
             lazy: &mut *self.lazy,
             index_alloc: &mut *self.index_alloc,
             config: self.config,
+            best_effort: self.best_effort,
+            warnings: &mut *self.warnings,
+            field_name: self.field_name,
         })
     }
 }
@@ -573,14 +654,17 @@ struct TupleSerializer<'a> {
     encoders: &'a mut [LazyEncoder], // [field0, field1, ..]
     index_alloc: &'a mut usize,
     config: Config,
+    best_effort: bool,
+    warnings: &'a mut Vec<QuantizationError>,
+    field_name: Option<&'static str>,
 }
 
 macro_rules! impl_tuple {
-    ($tr:ty, $fun:ident $(, $key:ident)?) => {
+    ($tr:ty, $fun:ident, $field_name:ident) => {
         impl $tr for TupleSerializer<'_> {
             ok_error_end!();
             #[inline(always)]
-            fn $fun<T: Serialize + ?Sized>(&mut self, $($key: &'static str,)? value: &T) -> Result<()> {
+            fn $fun<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<()> {
                 let (lazy, remaining) = core::mem::take(&mut self.encoders)
                     .split_first_mut()
                     .expect("length mismatch");
@@ -589,22 +673,60 @@ macro_rules! impl_tuple {
                     lazy,
                     index_alloc: &mut *self.index_alloc,
                     config: self.config,
+                    best_effort: self.best_effort,
+                    warnings: &mut *self.warnings,
+                    field_name: self.$field_name,
                 })
             }
-
-            $(
-                fn skip_field(&mut self, $key: &'static str) -> Result<()> {
-                    err("skip field is not supported")
-                }
-            )?
         }
     };
 }
-impl_tuple!(SerializeTuple, serialize_element);
-impl_tuple!(SerializeTupleStruct, serialize_field);
-impl_tuple!(SerializeTupleVariant, serialize_field);
-impl_tuple!(SerializeStruct, serialize_field, _key);
-impl_tuple!(SerializeStructVariant, serialize_field, _key);
+impl_tuple!(SerializeTuple, serialize_element, field_name);
+impl_tuple!(SerializeTupleStruct, serialize_field, field_name);
+impl_tuple!(SerializeTupleVariant, serialize_field, field_name);
+
+impl SerializeStruct for TupleSerializer<'_> {
+    ok_error_end!();
+    #[inline(always)]
+    fn serialize_field<T: Serialize + ?Sized>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<()> {
+        let (lazy, remaining) = core::mem::take(&mut self.encoders)
+            .split_first_mut()
+            .expect("length mismatch");
+        self.encoders = remaining;
+        value.serialize(EncoderWrapper {
+            lazy,
+            index_alloc: &mut *self.index_alloc,
+            config: self.config,
+            best_effort: self.best_effort,
+            warnings: &mut *self.warnings,
+            field_name: Some(key),
+        })
+    }
+
+    fn skip_field(&mut self, _key: &'static str) -> Result<()> {
+        err("skip field is not supported")
+    }
+}
+
+impl SerializeStructVariant for TupleSerializer<'_> {
+    ok_error_end!();
+    #[inline(always)]
+    fn serialize_field<T: Serialize + ?Sized>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<()> {
+        SerializeStruct::serialize_field(self, key, value)
+    }
+
+    fn skip_field(&mut self, _key: &'static str) -> Result<()> {
+        err("skip field is not supported")
+    }
+}
 
 struct MapSerializer<'a> {
     encoders: &'a mut (LazyEncoder, LazyEncoder), // (keys, values)
@@ -612,6 +734,9 @@ struct MapSerializer<'a> {
     len: usize,
     key_serialized: bool,
     config: Config,
+    best_effort: bool,
+    warnings: &'a mut Vec<QuantizationError>,
+    field_name: Option<&'static str>,
 }
 
 impl SerializeMap for MapSerializer<'_> {
@@ -629,6 +754,9 @@ impl SerializeMap for MapSerializer<'_> {
             lazy: &mut self.encoders.0,
             index_alloc: &mut *self.index_alloc,
             config: self.config,
+            best_effort: self.best_effort,
+            warnings: &mut *self.warnings,
+            field_name: self.field_name,
         })
     }
 
@@ -646,6 +774,9 @@ impl SerializeMap for MapSerializer<'_> {
             lazy: &mut self.encoders.1,
             index_alloc: &mut *self.index_alloc,
             config: self.config,
+            best_effort: self.best_effort,
+            warnings: &mut *self.warnings,
+            field_name: self.field_name,
         })
     }
     // TODO implement serialize_entry to avoid checking key_serialized.
