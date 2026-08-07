@@ -14,6 +14,15 @@ struct NamedSample {
     position: f64,
 }
 
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+struct SelectiveSample {
+    quantized: f64,
+    #[serde(with = "bitcode::skip_quantization")]
+    precise: f64,
+    #[serde(with = "bitcode::skip_quantization")]
+    precise_values: Vec<f32>,
+}
+
 #[test]
 fn full_precision_roundtrips_exactly() {
     let value = Sample {
@@ -78,4 +87,21 @@ fn best_effort_quantization_clamps_and_reports() {
     let decoded: NamedSample =
         quantized_bitcode::deserialize_with_config(&result.bytes, config).unwrap();
     assert_eq!(decoded.position, 32.767);
+}
+
+#[test]
+fn skip_quantization_preserves_selected_fields() {
+    let value = SelectiveSample {
+        quantized: 1.234567890123,
+        precise: 1.234567890123,
+        precise_values: vec![1.234567_f32, -9.876543_f32],
+    };
+    let config = quantized_bitcode::Config::fixed_i16(1000.0);
+    let bytes = quantized_bitcode::serialize_with_config(&value, config).unwrap();
+    let decoded: SelectiveSample =
+        quantized_bitcode::deserialize_with_config(&bytes, config).unwrap();
+
+    assert!((decoded.quantized - value.quantized).abs() > 0.0001);
+    assert_eq!(decoded.precise, value.precise);
+    assert_eq!(decoded.precise_values, value.precise_values);
 }

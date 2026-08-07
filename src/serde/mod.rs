@@ -8,6 +8,8 @@ mod guard;
 mod ser;
 mod variant;
 
+pub mod skip_quantization;
+
 pub use de::*;
 pub use ser::*;
 

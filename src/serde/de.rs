@@ -39,6 +39,7 @@ mod inner {
             decoder: &mut decoder,
             input: &mut bytes,
             config,
+            skip_quantization: false,
         })?;
         expect_eof(bytes)?;
         Ok(t)
@@ -117,6 +118,7 @@ struct DecoderWrapper<'a, 'de> {
     decoder: &'a mut SerdeDecoder<'de>,
     input: &'a mut &'de [u8],
     config: Config,
+    skip_quantization: bool,
 }
 
 macro_rules! specify {
@@ -248,6 +250,7 @@ impl<'de> Deserializer<'de> for DecoderWrapper<'_, 'de> {
                 decoder,
                 input: &mut *self.input,
                 config: self.config,
+                skip_quantization: self.skip_quantization,
             }),
             _ => err("invalid option"),
         }
@@ -270,11 +273,15 @@ impl<'de> Deserializer<'de> for DecoderWrapper<'_, 'de> {
     }
 
     #[inline(always)]
-    fn deserialize_newtype_struct<V>(self, _: &'static str, v: V) -> Result<V::Value>
+    fn deserialize_newtype_struct<V>(self, name: &'static str, v: V) -> Result<V::Value>
     where
         V: Visitor<'de>,
     {
-        v.visit_newtype_struct(self)
+        let mut this = self;
+        if name == crate::serde::skip_quantization::MARKER {
+            this.skip_quantization = true;
+        }
+        v.visit_newtype_struct(this)
     }
 
     fn deserialize_seq<V>(mut self, v: V) -> Result<V::Value>
@@ -305,6 +312,7 @@ impl<'de> Deserializer<'de> for DecoderWrapper<'_, 'de> {
                             decoder: &mut *self.wrapper.decoder,
                             input: &mut *self.wrapper.input,
                             config: self.wrapper.config,
+                            skip_quantization: self.wrapper.skip_quantization,
                         },
                     )?))
                 } else {
@@ -322,6 +330,7 @@ impl<'de> Deserializer<'de> for DecoderWrapper<'_, 'de> {
                 decoder,
                 input: self.input,
                 config: self.config,
+                skip_quantization: self.skip_quantization,
             },
             len,
         })
@@ -339,6 +348,7 @@ impl<'de> Deserializer<'de> for DecoderWrapper<'_, 'de> {
                 input: self.input,
                 index: 0,
                 config: self.config,
+                skip_quantization: self.skip_quantization,
             });
         }
 
@@ -374,6 +384,7 @@ impl<'de> Deserializer<'de> for DecoderWrapper<'_, 'de> {
             input: &'a mut &'de [u8],
             index: usize,
             config: Config,
+            skip_quantization: bool,
         }
         impl<'de> SeqAccess<'de> for Access<'_, 'de> {
             type Error = Error;
@@ -391,6 +402,7 @@ impl<'de> Deserializer<'de> for DecoderWrapper<'_, 'de> {
                             decoder,
                             input: &mut *self.input,
                             config: self.config,
+                            skip_quantization: self.skip_quantization,
                         },
                     )?))
                 } else {
@@ -409,6 +421,7 @@ impl<'de> Deserializer<'de> for DecoderWrapper<'_, 'de> {
             input: &mut *self.input,
             index: 0,
             config: self.config,
+            skip_quantization: self.skip_quantization,
         })
     }
 
@@ -433,6 +446,7 @@ impl<'de> Deserializer<'de> for DecoderWrapper<'_, 'de> {
             len: usize,
             key_deserialized: bool,
             config: Config,
+            skip_quantization: bool,
         }
 
         impl<'de> MapAccess<'de> for Access<'_, 'de> {
@@ -455,6 +469,7 @@ impl<'de> Deserializer<'de> for DecoderWrapper<'_, 'de> {
                             decoder: &mut self.decoders.0,
                             input: &mut *self.input,
                             config: self.config,
+                            skip_quantization: self.skip_quantization,
                         },
                     )?))
                 } else {
@@ -479,6 +494,7 @@ impl<'de> Deserializer<'de> for DecoderWrapper<'_, 'de> {
                         decoder: &mut self.decoders.1,
                         input: &mut *self.input,
                         config: self.config,
+                        skip_quantization: self.skip_quantization,
                     },
                 )
             }
@@ -496,6 +512,7 @@ impl<'de> Deserializer<'de> for DecoderWrapper<'_, 'de> {
             len,
             key_deserialized: false, // No keys have been deserialized yet, so next_value_seed can't be called.
             config: self.config,
+            skip_quantization: self.skip_quantization,
         })
     }
 
@@ -550,6 +567,14 @@ impl<'a, 'de> DecoderWrapper<'a, 'de> {
     where
         V: Visitor<'de>,
     {
+        if self.skip_quantization {
+            if is_f32 {
+                return v.visit_f32(specify!(self, F32).decode());
+            } else {
+                return v.visit_f64(specify!(self, U64).decode());
+            }
+        }
+
         match self.config.float_encoding {
             FloatEncoding::FullPrecision => {
                 if is_f32 {
@@ -602,6 +627,7 @@ impl<'a, 'de> EnumAccess<'de> for DecoderWrapper<'a, 'de> {
                 decoder,
                 input: &mut *self.input,
                 config: self.config,
+                skip_quantization: self.skip_quantization,
             },
         ))
     }
@@ -723,6 +749,7 @@ mod tests {
             decoder: &mut super::SerdeDecoder::Unspecified { length: 1 },
             input: &mut input.as_slice(),
             config: Config::full_precision(),
+            skip_quantization: false,
         };
 
         struct Visitor;

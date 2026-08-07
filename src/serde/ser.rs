@@ -76,6 +76,7 @@ mod inner {
             best_effort,
             warnings,
             field_name: None,
+            skip_quantization: false,
         })?;
         Ok(BestEffortSerialization {
             bytes: lazy.collect(index_alloc),
@@ -284,6 +285,7 @@ struct EncoderWrapper<'a> {
     best_effort: bool,
     warnings: &'a mut Vec<QuantizationError>,
     field_name: Option<&'static str>,
+    skip_quantization: bool,
 }
 
 impl<'a> EncoderWrapper<'a> {
@@ -309,6 +311,7 @@ impl<'a> EncoderWrapper<'a> {
             best_effort: self.best_effort,
             warnings: self.warnings,
             field_name: self.field_name,
+            skip_quantization: self.skip_quantization,
         })
     }
 }
@@ -404,11 +407,17 @@ impl<'a> Serializer for EncoderWrapper<'a> {
     }
 
     #[inline(always)]
-    fn serialize_newtype_struct<T: ?Sized>(self, _name: &'static str, value: &T) -> Result<Self::Ok>
+    fn serialize_newtype_struct<T: ?Sized>(self, name: &'static str, value: &T) -> Result<Self::Ok>
     where
         T: Serialize,
     {
-        value.serialize(self)
+        if name == crate::serde::skip_quantization::MARKER {
+            let mut this = self;
+            this.skip_quantization = true;
+            value.serialize(this)
+        } else {
+            value.serialize(self)
+        }
     }
 
     #[inline(always)]
@@ -439,6 +448,7 @@ impl<'a> Serializer for EncoderWrapper<'a> {
             best_effort: self.best_effort,
             warnings: &mut *self.warnings,
             field_name: self.field_name,
+            skip_quantization: self.skip_quantization,
         })
     }
 
@@ -453,6 +463,7 @@ impl<'a> Serializer for EncoderWrapper<'a> {
                 best_effort: self.best_effort,
                 warnings: &mut *self.warnings,
                 field_name: self.field_name,
+                skip_quantization: self.skip_quantization,
             });
         }
 
@@ -501,6 +512,7 @@ impl<'a> Serializer for EncoderWrapper<'a> {
             best_effort: self.best_effort,
             warnings: &mut *self.warnings,
             field_name: self.field_name,
+            skip_quantization: self.skip_quantization,
         })
     }
 
@@ -540,6 +552,7 @@ impl<'a> Serializer for EncoderWrapper<'a> {
             best_effort: self.best_effort,
             warnings: &mut *self.warnings,
             field_name: self.field_name,
+            skip_quantization: self.skip_quantization,
         })
     }
 
@@ -567,6 +580,15 @@ impl<'a> Serializer for EncoderWrapper<'a> {
 
 impl<'a> EncoderWrapper<'a> {
     fn serialize_float(self, value: f64, is_f32: bool) -> Result<()> {
+        if self.skip_quantization {
+            if is_f32 {
+                specify!(self, F32).encode(&(value as f32));
+            } else {
+                specify!(self, U64).encode(&value);
+            }
+            return Ok(());
+        }
+
         match self.config.float_encoding {
             FloatEncoding::FullPrecision => {
                 if is_f32 {
@@ -631,6 +653,7 @@ struct SeqSerializer<'a> {
     best_effort: bool,
     warnings: &'a mut Vec<QuantizationError>,
     field_name: Option<&'static str>,
+    skip_quantization: bool,
 }
 
 impl SerializeSeq for SeqSerializer<'_> {
@@ -646,6 +669,7 @@ impl SerializeSeq for SeqSerializer<'_> {
             best_effort: self.best_effort,
             warnings: &mut *self.warnings,
             field_name: self.field_name,
+            skip_quantization: self.skip_quantization,
         })
     }
 }
@@ -657,6 +681,7 @@ struct TupleSerializer<'a> {
     best_effort: bool,
     warnings: &'a mut Vec<QuantizationError>,
     field_name: Option<&'static str>,
+    skip_quantization: bool,
 }
 
 macro_rules! impl_tuple {
@@ -676,6 +701,7 @@ macro_rules! impl_tuple {
                     best_effort: self.best_effort,
                     warnings: &mut *self.warnings,
                     field_name: self.$field_name,
+                    skip_quantization: self.skip_quantization,
                 })
             }
         }
@@ -704,6 +730,7 @@ impl SerializeStruct for TupleSerializer<'_> {
             best_effort: self.best_effort,
             warnings: &mut *self.warnings,
             field_name: Some(key),
+            skip_quantization: self.skip_quantization,
         })
     }
 
@@ -737,6 +764,7 @@ struct MapSerializer<'a> {
     best_effort: bool,
     warnings: &'a mut Vec<QuantizationError>,
     field_name: Option<&'static str>,
+    skip_quantization: bool,
 }
 
 impl SerializeMap for MapSerializer<'_> {
@@ -757,6 +785,7 @@ impl SerializeMap for MapSerializer<'_> {
             best_effort: self.best_effort,
             warnings: &mut *self.warnings,
             field_name: self.field_name,
+            skip_quantization: self.skip_quantization,
         })
     }
 
@@ -777,6 +806,7 @@ impl SerializeMap for MapSerializer<'_> {
             best_effort: self.best_effort,
             warnings: &mut *self.warnings,
             field_name: self.field_name,
+            skip_quantization: self.skip_quantization,
         })
     }
     // TODO implement serialize_entry to avoid checking key_serialized.
@@ -850,6 +880,7 @@ mod tests {
                 best_effort: false,
                 warnings: &mut Vec::new(),
                 field_name: None,
+                skip_quantization: false,
             }
         };
     }
